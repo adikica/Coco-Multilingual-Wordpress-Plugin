@@ -1,0 +1,751 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Coco\MultilingualGroups\Admin;
+
+use Coco\MultilingualGroups\Plugin;
+use Coco\MultilingualGroups\Model\GroupRepository;
+use Coco\MultilingualGroups\Meta\PostMeta;
+
+final class Menu
+{
+    public static function init(): void
+    {
+        add_action('admin_menu', [self::class, 'registerMenu']);
+    }
+
+    public static function registerMenu(): void
+    {
+        add_menu_page(
+            __('Coco Content', 'coco-mg'),
+            __('Coco Content', 'coco-mg'),
+            'manage_options',
+            'coco-content',
+            [self::class, 'renderWelcome'],
+            'dashicons-translation',
+            58
+        );
+
+        $postTypes = Plugin::getSupportedPostTypes();
+        foreach ($postTypes as $postType) {
+            $obj   = get_post_type_object($postType);
+            $label = $obj && isset($obj->labels->name) ? $obj->labels->name : ucfirst($postType);
+
+            $slug = 'coco-groups-' . $postType;
+
+            add_submenu_page(
+                'coco-content',
+                sprintf(__('%s Groups', 'coco-mg'), $label),
+                sprintf(__('%s Groups', 'coco-mg'), $label),
+                'edit_posts',
+                $slug,
+                [self::class, 'renderGroupsRouter']
+            );
+        }
+
+        add_submenu_page(
+            'coco-content',
+            __('Readme & Usage', 'coco-mg'),
+            __('Readme & Usage', 'coco-mg'),
+            'manage_options',
+            'coco-groups-readme',
+            [self::class, 'renderReadme']
+        );
+    }
+
+    public static function renderWelcome(): void
+    {
+        $locales            = Plugin::getLocales();
+        $defaultLocale      = Plugin::getDefaultLocale();
+        $supportedPostTypes = Plugin::getSupportedPostTypes();
+
+        echo '<div class="wrap coco-mg-welcome"><h1>' . esc_html__('Coco Content', 'coco-mg') . '</h1>';
+
+        if (isset($_POST['coco_mg_settings_submit']) && check_admin_referer('coco_mg_settings')) {
+            if (current_user_can('manage_options')) {
+                self::saveSettings();
+                echo '<div class="notice notice-success"><p>' . esc_html__('Settings saved.', 'coco-mg') . '</p></div>';
+                $locales            = Plugin::getLocales();
+                $defaultLocale      = Plugin::getDefaultLocale();
+                $supportedPostTypes = Plugin::getSupportedPostTypes();
+            } else {
+                echo '<div class="notice notice-error"><p>' . esc_html__('You are not allowed to change these settings.', 'coco-mg') . '</p></div>';
+            }
+        }
+
+        if (isset($_GET['coco_mg_scan']) && $_GET['coco_mg_scan'] === '1' && check_admin_referer('coco_mg_scan')) {
+            if (current_user_can('manage_options')) {
+                $primaryLocale = isset($_GET['coco_mg_primary_locale']) ? sanitize_text_field((string) $_GET['coco_mg_primary_locale']) : $defaultLocale;
+                if (!array_key_exists($primaryLocale, $locales)) {
+                    $primaryLocale = $defaultLocale;
+                }
+
+                $results = self::runInitialScan($primaryLocale);
+                echo '<div class="notice notice-success"><p>';
+                printf(
+                    esc_html__('Scan completed (primary locale: %1$s). Processed %2$d posts, updated %3$d.', 'coco-mg'),
+                    esc_html($primaryLocale),
+                    (int) $results['processed'],
+                    (int) $results['updated']
+                );
+                echo '</p></div>';
+            } else {
+                echo '<div class="notice notice-error"><p>' . esc_html__('You are not allowed to run this scan.', 'coco-mg') . '</p></div>';
+            }
+        }
+
+        echo '<p>' . esc_html__('Use the Groups submenus to manage your multilingual content for each post type.', 'coco-mg') . '</p>';
+
+        echo '<h2>' . esc_html__('Coco Multilingual Settings', 'coco-mg') . '</h2>';
+        echo '<form method="post" action="">';
+        wp_nonce_field('coco_mg_settings');
+
+        echo '<h3>' . esc_html__('Locales', 'coco-mg') . '</h3>';
+        echo '<p>' . esc_html__('Define your active locales. One per line, format: code: Label (e.g. en: English).', 'coco-mg') . '</p>';
+
+        $localesLines = [];
+        foreach ($locales as $code => $label) {
+            $localesLines[] = $code . ': ' . $label;
+        }
+
+        echo '<textarea name="coco_mg_locales" rows="4" cols="50" class="large-text code">';
+        echo esc_textarea(implode("\n", $localesLines));
+        echo '</textarea>';
+
+        echo '<h3>' . esc_html__('Post types', 'coco-mg') . '</h3>';
+        echo '<p>' . esc_html__('Choose which post types should participate in multilingual grouping.', 'coco-mg') . '</p>';
+
+        $allTypes = get_post_types(['show_ui' => true], 'objects');
+        echo '<ul class="coco-mg-pt-list">';
+        foreach ($allTypes as $type => $obj) {
+            $checked = in_array($type, $supportedPostTypes, true);
+            printf(
+                '<li><label><input type="checkbox" name="coco_mg_post_types[]" value="%s"%s /> %s</label></li>',
+                esc_attr($type),
+                checked($checked, true, false),
+                esc_html($obj->labels->name ?? $type)
+            );
+        }
+        echo '</ul>';
+
+        echo '<p><button type="submit" name="coco_mg_settings_submit" class="button button-primary">';
+        echo esc_html__('Save settings', 'coco-mg');
+        echo '</button></p>';
+
+        echo '</form>';
+
+        echo '<h2>' . esc_html__('Initial scan for existing content', 'coco-mg') . '</h2>';
+        echo '<p>' . esc_html__('Assign existing pages/posts/services to Coco groups. Slugs that start with a locale prefix (e.g. en-, it-, fr-, de-) will use that locale. All other slugs will be treated as the chosen primary locale.', 'coco-mg') . '</p>';
+
+        echo '<form method="get" action="">';
+        echo '<input type="hidden" name="page" value="coco-content" />';
+        echo '<input type="hidden" name="coco_mg_scan" value="1" />';
+
+        echo '<label for="coco_mg_primary_locale"><strong>' . esc_html__('Primary locale for non-prefixed slugs', 'coco-mg') . '</strong> </label>';
+        echo '<select name="coco_mg_primary_locale" id="coco_mg_primary_locale">';
+        foreach ($locales as $code => $label) {
+            printf(
+                '<option value="%s"%s>%s</option>',
+                esc_attr($code),
+                selected($code, $defaultLocale, false),
+                esc_html($label . ' (' . $code . ')')
+            );
+        }
+        echo '</select> ';
+
+        wp_nonce_field('coco_mg_scan');
+
+        echo '<button type="submit" class="button button-secondary" style="margin-left:8px;">';
+        echo esc_html__('Scan existing content and create/update groups', 'coco-mg');
+        echo '</button>';
+
+        echo '<p class="description" style="margin-top:4px;">';
+        echo esc_html__('Example: If your primary language is Italian, choose "it" so all existing non-prefixed slugs like "about" or "chi-siamo" are treated as Italian.', 'coco-mg');
+        echo '</p>';
+
+        echo '</form>';
+
+        echo '</div>';
+    }
+
+    private static function saveSettings(): void
+    {
+        $rawLocales = isset($_POST['coco_mg_locales']) ? (string) wp_unslash($_POST['coco_mg_locales']) : '';
+        $locales = [];
+
+        foreach (preg_split('/\r?\n/', $rawLocales) as $line) {
+            $line = trim($line);
+            if ($line === '') {
+                continue;
+            }
+            $parts = explode(':', $line, 2);
+            $code  = sanitize_key(trim($parts[0] ?? ''));
+            $label = trim($parts[1] ?? '');
+            if ($code === '' || $label === '') {
+                continue;
+            }
+            $locales[$code] = $label;
+        }
+
+        if (!$locales) {
+            $locales = [
+                'en' => 'English',
+                'it' => 'Italian',
+                'fr' => 'French',
+                'de' => 'German',
+            ];
+        }
+
+        update_option('coco_mg_locales', $locales);
+
+        $rawTypes = isset($_POST['coco_mg_post_types']) ? (array) $_POST['coco_mg_post_types'] : [];
+        $types = [];
+
+        foreach ($rawTypes as $pt) {
+            $pt = sanitize_key((string) $pt);
+            if ($pt !== '') {
+                $types[] = $pt;
+            }
+        }
+
+        if (!$types) {
+            $types = ['page', 'post'];
+            if (post_type_exists('service')) {
+                $types[] = 'service';
+            }
+        }
+
+        update_option('coco_mg_post_types', $types);
+    }
+
+    private static function runInitialScan(string $primaryLocale): array
+    {
+        $processed = 0;
+        $updated   = 0;
+
+        $locales   = Plugin::getLocales();
+        $postTypes = Plugin::getSupportedPostTypes();
+
+        $groupsByBaseKey = [];
+
+        foreach ($postTypes as $postType) {
+            $posts = get_posts([
+                'post_type'      => $postType,
+                'posts_per_page' => -1,
+                'post_status'    => ['publish', 'draft', 'pending', 'private'],
+                'fields'         => 'ids',
+            ]);
+
+            if (!$posts) {
+                continue;
+            }
+
+            foreach ($posts as $postId) {
+                $postId = (int) $postId;
+                $processed++;
+
+                $slug = get_post_field('post_name', $postId);
+                if (!$slug) {
+                    continue;
+                }
+
+                $slug = (string) $slug;
+
+                $matchedLocale = null;
+                $baseKey       = $slug;
+
+                foreach ($locales as $code => $label) {
+                    $prefix = $code . '-';
+                    if (str_starts_with($slug, $prefix)) {
+                        $matchedLocale = $code;
+                        $baseKey       = substr($slug, strlen($prefix));
+                        break;
+                    }
+                }
+
+                if (!$matchedLocale) {
+                    $matchedLocale = $primaryLocale;
+                    $baseKey       = $slug;
+                }
+
+                $baseKey = sanitize_title($baseKey);
+                if ($baseKey === '') {
+                    continue;
+                }
+
+                $key = $postType . '|' . $baseKey;
+
+                $existingGroupId = PostMeta::getPostGroupId($postId);
+                if ($existingGroupId) {
+                    $groupId = $existingGroupId;
+                    $groupsByBaseKey[$key] = $groupId;
+                } elseif (isset($groupsByBaseKey[$key])) {
+                    $groupId = (int) $groupsByBaseKey[$key];
+                } else {
+                    $groupId = GroupRepository::createGroup($postType);
+                    $groupsByBaseKey[$key] = $groupId;
+                }
+
+                if ($groupId <= 0) {
+                    continue;
+                }
+
+                update_post_meta($postId, '_coco_locale', $matchedLocale);
+                update_post_meta($postId, '_coco_group_id', $groupId);
+                GroupRepository::touchGroup($groupId);
+                $updated++;
+            }
+        }
+
+        return [
+            'processed' => $processed,
+            'updated'   => $updated,
+        ];
+    }
+
+    public static function renderGroupsRouter(): void
+    {
+        $page = isset($_GET['page']) ? (string) $_GET['page'] : '';
+        $postType = '';
+
+        if (str_starts_with($page, 'coco-groups-')) {
+            $postType = substr($page, strlen('coco-groups-'));
+        }
+
+        if ($postType === '') {
+            echo '<div class="wrap"><h1>' . esc_html__('Coco Groups', 'coco-mg') . '</h1>';
+            echo '<p>' . esc_html__('Unknown post type for this groups page.', 'coco-mg') . '</p></div>';
+            return;
+        }
+
+        $obj   = get_post_type_object($postType);
+        $label = $obj && isset($obj->labels->name) ? $obj->labels->name : ucfirst($postType);
+
+        self::renderGroupsForPostType($postType, sprintf(__('%s Groups', 'coco-mg'), $label));
+    }
+
+
+    private static function renderGroupsForPostType(string $postType, string $title): void
+{
+    $groups  = GroupRepository::getGroups($postType);
+    $locales = Plugin::getLocales();
+
+    echo '<div class="wrap coco-mg-groups">';
+    echo '<h1>' . esc_html($title) . '</h1>';
+
+    // Delete empty groups.
+    if (isset($_POST['coco_mg_delete_empty']) && check_admin_referer('coco_mg_delete_empty_' . $postType)) {
+        if (current_user_can('manage_options')) {
+            GroupRepository::deleteEmptyGroups($postType);
+            echo '<div class="notice notice-success"><p>' . esc_html__('Empty groups deleted.', 'coco-mg') . '</p></div>';
+            $groups  = GroupRepository::getGroups($postType);
+        } else {
+            echo '<div class="notice notice-error"><p>' . esc_html__('You are not allowed to delete groups.', 'coco-mg') . '</p></div>';
+        }
+    }
+
+    // Handle "set as home group" / "unset home group" actions.
+    if (isset($_GET['coco_mg_home_action'], $_GET['group_id'], $_GET['_coco_mg_home_nonce'])) {
+        $action   = (string) $_GET['coco_mg_home_action'];
+        $groupId  = (int) $_GET['group_id'];
+        $nonce    = (string) $_GET['_coco_mg_home_nonce'];
+
+        if (wp_verify_nonce($nonce, 'coco_mg_home_' . $postType) && current_user_can('manage_options')) {
+            if ($action === 'set' && $groupId > 0) {
+                GroupRepository::setHomeGroup($groupId, $postType);
+                echo '<div class="notice notice-success"><p>' . esc_html__('Home group set for this post type.', 'coco-mg') . '</p></div>';
+                $groups  = GroupRepository::getGroups($postType);
+            } elseif ($action === 'unset' && $groupId > 0) {
+                GroupRepository::clearHomeGroup($groupId, $postType);
+                echo '<div class="notice notice-success"><p>' . esc_html__('Home group unset for this group.', 'coco-mg') . '</p></div>';
+                $groups  = GroupRepository::getGroups($postType);
+            }
+        } else {
+            echo '<div class="notice notice-error"><p>' . esc_html__('You are not allowed to modify the home group.', 'coco-mg') . '</p></div>';
+        }
+    }
+
+    // Handle "Move into this group" action (assign existing post to group + locale).
+    if (
+        isset($_POST['coco_mg_move_submit'], $_POST['group_id'], $_POST['post_id'], $_POST['locale']) &&
+        check_admin_referer('coco_mg_move_' . $postType)
+    ) {
+        $groupId = (int) $_POST['group_id'];
+        $postId  = (int) $_POST['post_id'];
+        $locale  = sanitize_key((string) $_POST['locale']);
+
+        if ($groupId > 0 && $postId > 0 && $locale !== '' && current_user_can('edit_post', $postId)) {
+            update_post_meta($postId, '_coco_group_id', $groupId);
+            update_post_meta($postId, '_coco_locale', $locale);
+            GroupRepository::touchGroup($groupId);
+
+            echo '<div class="notice notice-success"><p>' . esc_html__('Post moved into this group.', 'coco-mg') . '</p></div>';
+            $groups  = GroupRepository::getGroups($postType);
+        } else {
+            echo '<div class="notice notice-error"><p>' . esc_html__('Could not move post into this group.', 'coco-mg') . '</p></div>';
+        }
+    }
+
+    // Toolbar: delete empty groups button.
+    echo '<form method="post" style="margin-bottom:10px;">';
+    wp_nonce_field('coco_mg_delete_empty_' . $postType);
+    echo '<button type="submit" name="coco_mg_delete_empty" class="button button-secondary">';
+    echo esc_html__('Delete empty groups', 'coco-mg');
+    echo '</button>';
+    echo '</form>';
+
+    if (!$groups) {
+        echo '<p>' . esc_html__('No groups found yet. Create or edit a post in this post type and it will appear here.', 'coco-mg') . '</p>';
+        echo '</div>';
+        return;
+    }
+
+    echo '<table class="widefat striped coco-mg-table">';
+    echo '<thead><tr>';
+    echo '<th>' . esc_html__('Group ID', 'coco-mg') . '</th>';
+    echo '<th>' . esc_html__('Post type', 'coco-mg') . '</th>';
+    echo '<th>' . esc_html__('Home group?', 'coco-mg') . '</th>';
+    foreach ($locales as $code => $label) {
+        echo '<th>' . esc_html($label) . '</th>';
+    }
+    echo '</tr></thead><tbody>';
+
+    foreach ($groups as $group) {
+        $groupId = (int) ($group['id'] ?? 0);
+        if ($groupId <= 0) {
+            continue;
+        }
+
+        $isHome = !empty($group['is_home']);
+        $rowPosts = GroupRepository::getGroupPosts($groupId, $postType, array_keys($locales));
+
+        echo '<tr>';
+        echo '<td>' . esc_html((string) $groupId) . '</td>';
+        echo '<td>' . esc_html($postType) . '</td>';
+
+        // Home group column
+        echo '<td class="coco-mg-home-col">';
+        $homeNonce = wp_create_nonce('coco_mg_home_' . $postType);
+        if ($isHome) {
+            echo '<span class="coco-mg-home-badge">' . esc_html__('Yes (homepage group)', 'coco-mg') . '</span><br />';
+            $unsetUrl = add_query_arg(
+                [
+                    'page'                 => 'coco-groups-' . $postType,
+                    'coco_mg_home_action'  => 'unset',
+                    'group_id'             => $groupId,
+                    '_coco_mg_home_nonce'  => $homeNonce,
+                ],
+                admin_url('admin.php')
+            );
+            echo '<a href="' . esc_url($unsetUrl) . '">' . esc_html__('Unset', 'coco-mg') . '</a>';
+        } else {
+            $setUrl = add_query_arg(
+                [
+                    'page'                 => 'coco-groups-' . $postType,
+                    'coco_mg_home_action'  => 'set',
+                    'group_id'             => $groupId,
+                    '_coco_mg_home_nonce'  => $homeNonce,
+                ],
+                admin_url('admin.php')
+            );
+            echo '<a href="' . esc_url($setUrl) . '">' . esc_html__('Set as homepage group', 'coco-mg') . '</a>';
+        }
+        echo '</td>';
+
+        foreach ($locales as $code => $label) {
+            $postRow = $rowPosts[$code] ?? null;
+
+            if ($postRow) {
+                $postId = (int) $postRow['ID'];
+                $titleP = $postRow['post_title'] ?: sprintf('[ID %d]', $postId);
+                $status = $postRow['post_status'];
+
+                $editUrl = get_edit_post_link($postId, '');
+                $viewUrl = get_permalink($postId);
+
+                echo '<td>';
+                echo '<strong>' . esc_html($titleP) . '</strong><br />';
+                echo '<span class="status status-' . esc_attr($status) . '">' . esc_html($status) . '</span><br />';
+                echo '<a href="' . esc_url($editUrl) . '">' . esc_html__('Edit', 'coco-mg') . '</a> | ';
+                echo '<a href="' . esc_url($viewUrl) . '" target="_blank" rel="noopener">' . esc_html__('View', 'coco-mg') . '</a>';
+                echo '</td>';
+            } else {
+                $createUrl = add_query_arg(
+                    [
+                        'post_type'     => $postType,
+                        'coco_locale'   => $code,
+                        'coco_group_id' => $groupId,
+                    ],
+                    admin_url('post-new.php')
+                );
+
+                echo '<td class="coco-missing-locale">';
+                echo '<em>' . esc_html__('Missing', 'coco-mg') . '</em><br />';
+                echo '<a href="' . esc_url($createUrl) . '">' . esc_html__('Create', 'coco-mg') . '</a>';
+
+                // Move existing post into this group (small inline form with dropdown).
+                $postsForLocale = get_posts([
+                    'post_type'      => $postType,
+                    'posts_per_page' => 50,
+                    'post_status'    => ['publish','draft','pending','private'],
+                    'meta_key'       => '_coco_locale',
+                    'meta_value'     => $code,
+                    'fields'         => 'ids',
+                ]);
+
+                if ($postsForLocale) {
+                    echo '<form method="post" style="margin-top:6px;">';
+                    wp_nonce_field('coco_mg_move_' . $postType);
+                    echo '<input type="hidden" name="group_id" value="' . esc_attr((string) $groupId) . '" />';
+                    echo '<input type="hidden" name="locale" value="' . esc_attr($code) . '" />';
+                    echo '<select name="post_id" style="max-width:140px;">';
+                    foreach ($postsForLocale as $pid) {
+                        $title = get_the_title($pid);
+                        if ($title === '') {
+                            $title = sprintf('[ID %d]', $pid);
+                        }
+                        printf(
+                            '<option value="%d">%s</option>',
+                            (int) $pid,
+                            esc_html($title)
+                        );
+                    }
+                    echo '</select> ';
+                    echo '<button type="submit" name="coco_mg_move_submit" class="button button-small">';
+                    echo esc_html__('Move existing', 'coco-mg');
+                    echo '</button>';
+                    echo '</form>';
+                }
+
+                echo '</td>';
+            }
+        }
+
+        echo '</tr>';
+    }
+
+    echo '</tbody></table>';
+    echo '</div>';
+}
+public static function renderReadme(): void
+    {
+        ?>
+        <div class="wrap coco-mg-readme">
+            <h1><?php esc_html_e('Coco Multilingual Groups – Readme & Usage', 'coco-mg'); ?></h1>
+
+            <p>
+                <?php esc_html_e('This page explains how to use Coco Multilingual Groups for pages, posts and custom post types with multiple locales such as English (en), Italian (it), French (fr), German (de), and any others you add in settings.', 'coco-mg'); ?>
+            </p>
+
+            <hr />
+
+            <h2>1. Core concepts</h2>
+            <ul>
+                <li><strong>Group ID</strong> – links all translations of the same logical page/post (e.g. EN/IT/FR/DE variants).</li>
+                <li><strong>Locale</strong> – stored in post meta <code>_coco_locale</code> (e.g. <code>en</code>, <code>it</code>, <code>fr</code>, <code>de</code>).</li>
+                <li><strong>Group mapping</strong> – stored in post meta <code>_coco_group_id</code>. One post per locale in each group.</li>
+                <li><strong>Homepage group</strong> – optional flag on a group (for pages) indicating that all its locales are considered “homepages” and should use <code>/</code> instead of a slug.</li>
+            </ul>
+
+            <p>
+                You manage groups via
+                <strong>Coco Content → {Post type} Groups</strong>, e.g. <strong>Page Groups</strong>, <strong>Post Groups</strong>,
+                or any custom post type you enabled in the settings.
+            </p>
+
+            <hr />
+
+            <h2>2. Locales &amp; post types configuration</h2>
+
+            <p>
+                Go to <strong>Coco Content → Coco Content</strong> (the main page) to configure:
+            </p>
+            <ul>
+                <li><strong>Locales</strong> – each line in the format <code>code: Label</code>, for example:</li>
+            </ul>
+
+<pre><code>en: English
+it: Italian
+fr: French
+de: German
+</code></pre>
+
+            <ul>
+                <li><strong>Post types</strong> – check which post types (page, post, service, etc.) should be grouped translationally.</li>
+            </ul>
+
+            <p>
+                The first locale in the list is treated as the <strong>default locale</strong> (used as a fallback by helpers).
+            </p>
+
+            <hr />
+
+            <h2>3. Homepage group (shared homepage for all locales)</h2>
+
+            <p>
+                For pages, you can mark exactly one group as the <strong>homepage group</strong> via
+                <strong>Coco Content → Page Groups</strong>:
+            </p>
+            <ul>
+                <li>In the table, locate the row representing your home pages (EN/IT/FR/DE variants).</li>
+                <li>Click <strong>“Set as homepage group”</strong> in the “Home group?” column.</li>
+            </ul>
+
+            <p>
+                Once set:
+            </p>
+            <ul>
+                <li>All pages in this group (for all locales) behave as “home” from the plugin’s perspective.</li>
+                <li>Their permalinks are collapsed to <code>/</code> (no slug).</li>
+                <li>If someone visits <code>/some-home-slug</code>, WordPress will be redirected to <code>/</code>.</li>
+            </ul>
+
+            <p>
+                If no explicit homepage group is set, the plugin falls back to the group of the static front page (Settings → Reading → Homepage).
+            </p>
+
+            <hr />
+
+            <h2>4. Language switcher shortcode</h2>
+
+            <p>
+                Use the shortcode <code>[coco_lang_switcher]</code> to display a language switcher on a page.
+            </p>
+
+<pre><code>[coco_lang_switcher]</code></pre>
+
+            <p>Examples of usage:</p>
+
+            <ul>
+                <li>Place it inside the content via the <strong>Shortcode block</strong> (Gutenberg).</li>
+                <li>Place it in a PHP template: <code>&lt;?php echo do_shortcode('[coco_lang_switcher]'); ?&gt;</code></li>
+            </ul>
+
+            <p>
+                The switcher:
+            </p>
+            <ul>
+                <li>Detects the current post’s <code>_coco_group_id</code> and <code>_coco_locale</code>.</li>
+                <li>Finds siblings (EN / IT / FR / DE) within the same group.</li>
+                <li>Outputs links to those posts, with the current locale marked as “current”.</li>
+            </ul>
+
+            <hr />
+
+            <h2>5. Template helpers for locale-aware layouts</h2>
+
+            <p>
+                The plugin exposes a few global template helpers (defined in <code>src/template-tags.php</code>).
+                These functions only exist when the plugin is active.
+            </p>
+
+            <h3>5.1. Detect current locale</h3>
+
+<pre><code>&lt;?php
+$locale = coco_current_locale();
+
+if (coco_is_locale('en')) {
+    // English layout
+} elseif (coco_is_locale('it')) {
+    // Italian layout
+} elseif (coco_is_locale('fr')) {
+    // French layout
+} elseif (coco_is_locale('de')) {
+    // German layout
+}
+?&gt;
+</code></pre>
+
+            <p>
+                If you add more locales later (e.g. es, sq), <code>coco_current_locale()</code> will return those too.
+            </p>
+
+            <h3>5.2. Locale-aware menus</h3>
+
+            <p>
+                Register menu locations in your theme (example for EN / IT / FR / DE):
+            </p>
+
+<pre><code>register_nav_menus([
+    'primary_en' =&gt; 'Primary (English)',
+    'primary_it' =&gt; 'Primary (Italian)',
+    'primary_fr' =&gt; 'Primary (French)',
+    'primary_de' =&gt; 'Primary (German)',
+]);
+</code></pre>
+
+            <p>Then, in your header template:</p>
+
+<pre><code>&lt;?php
+if (function_exists('coco_render_menu_for_locale')) {
+    coco_render_menu_for_locale('primary');
+} else {
+    wp_nav_menu([
+        'theme_location' =&gt; 'primary_en',
+        'container'      =&gt; false,
+        'menu_class'     =&gt; 'main-nav',
+    ]);
+}
+?&gt;
+</code></pre>
+
+            <p>
+                You can also use the shortcode:
+            </p>
+
+<pre><code>[coco_menu location="primary" fallback="primary_en"]</code></pre>
+
+            <h3>5.3. Locale-aware footer partials</h3>
+
+<pre><code>&lt;?php if (function_exists('coco_is_locale')): ?&gt;
+
+    &lt;?php if (coco_is_locale('en')): ?&gt;
+        &lt;?php get_template_part('template-parts/footer/footer', 'en'); ?&gt;
+    &lt;?php elseif (coco_is_locale('it')): ?&gt;
+        &lt;?php get_template_part('template-parts/footer/footer', 'it'); ?&gt;
+    &lt;?php elseif (coco_is_locale('fr')): ?&gt;
+        &lt;?php get_template_part('template-parts/footer/footer', 'fr'); ?&gt;
+    &lt;?php elseif (coco_is_locale('de')): ?&gt;
+        &lt;?php get_template_part('template-parts/footer/footer', 'de'); ?&gt;
+    &lt;?php else: ?&gt;
+        &lt;?php get_template_part('template-parts/footer/footer', 'default'); ?&gt;
+    &lt;?php endif; ?&gt;
+
+&lt;?php else: ?&gt;
+
+    &lt;?php get_template_part('template-parts/footer/footer', 'default'); ?&gt;
+
+&lt;?php endif; ?&gt;
+</code></pre>
+
+            <h3>5.4. Locale-aware sidebars</h3>
+
+<pre><code>&lt;?php
+if (function_exists('coco_sidebar_id')) {
+    $sidebar_id = coco_sidebar_id('sidebar');
+} else {
+    $sidebar_id = 'sidebar_en';
+}
+
+if (is_active_sidebar($sidebar_id)) {
+    dynamic_sidebar($sidebar_id);
+}
+?&gt;
+</code></pre>
+
+            <hr />
+
+            <h2>6. Hreflang tags</h2>
+
+            <p>
+                The plugin outputs <code>&lt;link rel="alternate" hreflang="..."&gt;</code> tags in <code>&lt;head&gt;</code> for all translations in a group, plus an <code>x-default</code> for the first configured locale.
+            </p>
+
+            <hr />
+
+            <p><em><?php esc_html_e('Tip: You can safely add new locales (e.g. de) or remove ones (e.g. fr) later via settings without touching theme code – the helpers and groups will automatically follow your configuration.', 'coco-mg'); ?></em></p>
+        </div>
+        <?php
+    }
+}

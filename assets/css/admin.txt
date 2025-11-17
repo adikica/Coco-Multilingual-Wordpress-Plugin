@@ -1,0 +1,84 @@
+.coco-mg-welcome h1,
+.coco-mg-groups h1,
+.coco-mg-readme h1 {
+  margin-bottom: 16px;
+}
+
+.coco-mg-pt-list {
+  list-style: disc;
+  margin-left: 20px;
+}
+
+.coco-mg-pt-list li {
+  margin: 2px 0;
+}
+
+.coco-mg-table th,
+.coco-mg-table td {
+  vertical-align: top;
+}
+
+.coco-mg-table td.coco-missing-locale {
+  background: #fff8f0;
+}
+
+.coco-mg-table td.coco-missing-locale em {
+  color: #a00;
+}
+
+.coco-lang-switcher {
+  margin: 0;
+  padding: 0;
+}
+
+.coco-lang-switcher__list {
+  list-style: none;
+  display: flex;
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+}
+
+.coco-lang-switcher__item .coco-lang-switcher__link {
+  text-decoration: none;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid #ddd;
+  font-size: 13px;
+}
+
+.coco-lang-switcher__item.is-current .coco-lang-switcher__link {
+  background: #0073aa;
+  border-color: #0073aa;
+  color: #fff;
+}
+
+.coco-mg-readme pre {
+  background: #f5f5f5;
+  padding: 10px;
+  overflow-x: auto;
+  border-radius: 4px;
+}
+
+.coco-mg-readme code {
+  font-family: Menlo, Monaco, Consolas, "Courier New", monospace;
+}
+
+.coco-mg-readme ul {
+  list-style: disc;
+  margin-left: 20px;
+}
+
+.coco-mg-groups .coco-mg-home-col {
+  white-space: nowrap;
+}
+
+.coco-mg-home-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: #46b450;
+  color: #fff;
+  font-size: 11px;
+  margin-bottom: 2px;
+}
